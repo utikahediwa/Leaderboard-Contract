@@ -13,10 +13,15 @@
 (define-constant err-insufficient-payment (err u303))
 (define-constant err-already-joined (err u304))
 (define-constant err-no-prizes-left (err u305))
+(define-constant err-achievement-not-found (err u400))
+(define-constant err-achievement-already-unlocked (err u401))
+(define-constant err-achievement-locked (err u402))
+(define-constant err-invalid-achievement-type (err u403))
 
 (define-data-var total-players uint u0)
 (define-data-var contract-active bool true)
 (define-data-var tournament-counter uint u0)
+(define-data-var achievement-counter uint u0)
 
 (define-map player-scores principal uint)
 (define-map player-names principal (string-ascii 50))
@@ -42,6 +47,27 @@
 
 (define-map player-tournaments principal (list 5 uint))
 
+(define-map achievements uint {
+  name: (string-ascii 50),
+  description: (string-ascii 200),
+  achievement-type: (string-ascii 20),
+  threshold: uint,
+  reward-points: uint,
+  created-block: uint
+})
+
+(define-map player-achievements {player: principal, achievement-id: uint} {
+  unlocked: bool,
+  unlocked-block: uint,
+  progress: uint
+})
+
+(define-map player-achievement-stats principal {
+  total-unlocked: uint,
+  total-points: uint,
+  first-achievement-block: uint
+})
+
 (define-public (register-player (name (string-ascii 50)))
   (let ((caller tx-sender))
     (asserts! (var-get contract-active) err-contract-disabled)
@@ -50,6 +76,7 @@
     (map-set player-names caller name)
     (map-set player-scores caller u0)
     (var-set total-players (+ (var-get total-players) u1))
+    (initialize-player-achievements caller)
     (ok true)))
 
 (define-public (update-score (player principal) (new-score uint))
@@ -60,6 +87,7 @@
     (asserts! (is-some (map-get? player-names player)) err-player-not-found)
     (asserts! (>= new-score current-score) err-invalid-score)
     (map-set player-scores player new-score)
+    (check-score-achievements player new-score)
     (ok true)))
 
 (define-public (submit-score (score uint))
@@ -513,5 +541,193 @@
   (ok {
     total-tournaments: (var-get tournament-counter),
     active-tournaments: (len (filter-active-tournaments (list u1 u2 u3 u4 u5))),
+    contract-active: (var-get contract-active)
+  }))
+
+(define-private (initialize-player-achievements (player principal))
+  (map-set player-achievement-stats player {
+    total-unlocked: u0,
+    total-points: u0,
+    first-achievement-block: u0
+  }))
+
+(define-public (create-achievement (name (string-ascii 50)) (description (string-ascii 200)) (achievement-type (string-ascii 20)) (threshold uint) (reward-points uint))
+  (let ((achievement-id (+ (var-get achievement-counter) u1)))
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (> (len name) u0) err-invalid-name)
+    (asserts! (> (len description) u0) err-invalid-name)
+    (asserts! (> reward-points u0) err-invalid-limit)
+    (map-set achievements achievement-id {
+      name: name,
+      description: description,
+      achievement-type: achievement-type,
+      threshold: threshold,
+      reward-points: reward-points,
+      created-block: burn-block-height
+    })
+    (var-set achievement-counter achievement-id)
+    (ok achievement-id)))
+
+(define-private (check-score-achievements (player principal) (new-score uint))
+  (let ((achievement-ids (list u1 u2 u3 u4 u5)))
+    (fold check-single-achievement achievement-ids {player: player, score: new-score})))
+
+(define-private (check-single-achievement (achievement-id uint) (state {player: principal, score: uint}))
+  (let ((achievement-data (map-get? achievements achievement-id))
+        (player (get player state))
+        (score (get score state)))
+    (match achievement-data
+      data (if (and (is-eq (get achievement-type data) "score")
+                    (>= score (get threshold data))
+                    (not (is-achievement-unlocked player achievement-id)))
+               (unlock-achievement player achievement-id)
+               true)
+      true)
+    state))
+
+(define-private (is-achievement-unlocked (player principal) (achievement-id uint))
+  (default-to false (get unlocked (map-get? player-achievements {player: player, achievement-id: achievement-id}))))
+
+(define-private (unlock-achievement (player principal) (achievement-id uint))
+  (let ((achievement-data (unwrap-panic (map-get? achievements achievement-id)))
+        (current-stats (default-to {total-unlocked: u0, total-points: u0, first-achievement-block: u0} 
+                                   (map-get? player-achievement-stats player))))
+    (map-set player-achievements {player: player, achievement-id: achievement-id} {
+      unlocked: true,
+      unlocked-block: burn-block-height,
+      progress: (get threshold achievement-data)
+    })
+    (map-set player-achievement-stats player {
+      total-unlocked: (+ (get total-unlocked current-stats) u1),
+      total-points: (+ (get total-points current-stats) (get reward-points achievement-data)),
+      first-achievement-block: (if (is-eq (get total-unlocked current-stats) u0)
+                                   burn-block-height
+                                   (get first-achievement-block current-stats))
+    })))
+
+(define-public (manual-unlock-achievement (player principal) (achievement-id uint))
+  (let ((achievement-data (unwrap! (map-get? achievements achievement-id) err-achievement-not-found)))
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (is-some (map-get? player-names player)) err-player-not-found)
+    (asserts! (not (is-achievement-unlocked player achievement-id)) err-achievement-already-unlocked)
+    (unlock-achievement player achievement-id)
+    (ok true)))
+
+(define-read-only (get-achievement-info (achievement-id uint))
+  (match (map-get? achievements achievement-id)
+    achievement-data (ok achievement-data)
+    err-achievement-not-found))
+
+(define-read-only (get-player-achievements (player principal))
+  (let ((achievement-ids (list u1 u2 u3 u4 u5)))
+    (ok (filter-player-achievements achievement-ids player))))
+
+(define-private (filter-player-achievements (achievement-ids (list 5 uint)) (player principal))
+  (fold check-player-achievement achievement-ids {player: player, result: (list)}))
+
+(define-private (check-player-achievement (achievement-id uint) (state {player: principal, result: (list 5 {achievement-id: uint, unlocked: bool, progress: uint})}))
+  (let ((player (get player state))
+        (achievement-data (map-get? player-achievements {player: player, achievement-id: achievement-id})))
+    (match achievement-data
+      data {
+        player: player,
+        result: (unwrap-panic (as-max-len? (append (get result state) {
+          achievement-id: achievement-id,
+          unlocked: (get unlocked data),
+          progress: (get progress data)
+        }) u5))
+      }
+      state)))
+
+(define-read-only (get-player-achievement-stats (player principal))
+  (ok (default-to {total-unlocked: u0, total-points: u0, first-achievement-block: u0}
+                  (map-get? player-achievement-stats player))))
+
+(define-read-only (get-all-achievements)
+  (let ((achievement-ids (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10)))
+    (ok (filter-all-achievements achievement-ids))))
+
+(define-private (filter-all-achievements (achievement-ids (list 10 uint)))
+  (fold build-achievement-list achievement-ids (list)))
+
+(define-private (build-achievement-list (achievement-id uint) (result (list 10 {achievement-id: uint, name: (string-ascii 50), description: (string-ascii 200)})))
+  (let ((achievement-data (map-get? achievements achievement-id)))
+    (match achievement-data
+      data (unwrap-panic (as-max-len? (append result {
+        achievement-id: achievement-id,
+        name: (get name data),
+        description: (get description data)
+      }) u10))
+      result)))
+
+(define-read-only (get-achievement-leaderboard)
+  (let ((sample-players (list 
+    'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM
+    'ST1SJ3DTE5DN7X54YDH5D64R3BCB6A2AG2ZQ8YPD5
+    'ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG
+  )))
+    (ok (sort-players-by-achievements sample-players))))
+
+(define-private (sort-players-by-achievements (players (list 3 principal)))
+  (fold build-achievement-leaderboard players (list)))
+
+(define-private (build-achievement-leaderboard (player principal) (result (list 3 {player: principal, total-unlocked: uint, total-points: uint})))
+  (let ((stats (default-to {total-unlocked: u0, total-points: u0, first-achievement-block: u0}
+                           (map-get? player-achievement-stats player))))
+    (if (is-some (map-get? player-names player))
+        (unwrap-panic (as-max-len? (append result {
+          player: player,
+          total-unlocked: (get total-unlocked stats),
+          total-points: (get total-points stats)
+        }) u3))
+        result)))
+
+(define-public (update-achievement-progress (player principal) (achievement-id uint) (progress uint))
+  (let ((achievement-data (unwrap! (map-get? achievements achievement-id) err-achievement-not-found))
+        (current-progress (map-get? player-achievements {player: player, achievement-id: achievement-id})))
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (is-some (map-get? player-names player)) err-player-not-found)
+    (asserts! (not (is-achievement-unlocked player achievement-id)) err-achievement-already-unlocked)
+    (map-set player-achievements {player: player, achievement-id: achievement-id} {
+      unlocked: false,
+      unlocked-block: u0,
+      progress: progress
+    })
+    (if (>= progress (get threshold achievement-data))
+        (unlock-achievement player achievement-id)
+        true)
+    (ok true)))
+
+(define-read-only (get-achievement-progress (player principal) (achievement-id uint))
+  (let ((progress-data (map-get? player-achievements {player: player, achievement-id: achievement-id})))
+    (match progress-data
+      data (ok (get progress data))
+      (ok u0))))
+
+(define-read-only (get-players-with-achievement (achievement-id uint))
+  (let ((sample-players (list 
+    'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM
+    'ST1SJ3DTE5DN7X54YDH5D64R3BCB6A2AG2ZQ8YPD5
+    'ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG
+  )))
+    (ok (filter-players-with-achievement sample-players achievement-id))))
+
+(define-private (filter-players-with-achievement (players (list 3 principal)) (achievement-id uint))
+  (fold check-player-has-achievement players {achievement-id: achievement-id, result: (list)}))
+
+(define-private (check-player-has-achievement (player principal) (state {achievement-id: uint, result: (list 3 principal)}))
+  (if (is-achievement-unlocked player (get achievement-id state))
+      {
+        achievement-id: (get achievement-id state),
+        result: (unwrap-panic (as-max-len? (append (get result state) player) u3))
+      }
+      state))
+
+(define-read-only (get-achievement-stats)
+  (ok {
+    total-achievements: (var-get achievement-counter),
     contract-active: (var-get contract-active)
   }))
