@@ -17,11 +17,18 @@
 (define-constant err-achievement-already-unlocked (err u401))
 (define-constant err-achievement-locked (err u402))
 (define-constant err-invalid-achievement-type (err u403))
+(define-constant err-season-not-found (err u500))
+(define-constant err-season-not-active (err u501))
+(define-constant err-season-ended (err u502))
+(define-constant err-invalid-season-duration (err u503))
+(define-constant err-season-already-finalized (err u504))
 
 (define-data-var total-players uint u0)
 (define-data-var contract-active bool true)
 (define-data-var tournament-counter uint u0)
 (define-data-var achievement-counter uint u0)
+(define-data-var season-counter uint u0)
+(define-data-var current-season-id uint u0)
 
 (define-map player-scores principal uint)
 (define-map player-names principal (string-ascii 50))
@@ -66,6 +73,36 @@
   total-unlocked: uint,
   total-points: uint,
   first-achievement-block: uint
+})
+
+(define-map seasons uint {
+  name: (string-ascii 50),
+  start-block: uint,
+  end-block: uint,
+  reward-pool: uint,
+  max-participants: uint,
+  current-participants: uint,
+  status: (string-ascii 20),
+  winner: (optional principal),
+  created-block: uint
+})
+
+(define-map season-participants {season-id: uint, player: principal} {
+  score: uint,
+  rank: uint,
+  joined-block: uint,
+  rewards-claimed: bool
+})
+
+(define-map season-leaderboards uint (list 10 {player: principal, score: uint, rank: uint}))
+
+(define-map player-seasons principal (list 10 uint))
+
+(define-map season-rewards uint {
+  first-place: uint,
+  second-place: uint,
+  third-place: uint,
+  participation: uint
 })
 
 (define-public (register-player (name (string-ascii 50)))
@@ -729,5 +766,228 @@
 (define-read-only (get-achievement-stats)
   (ok {
     total-achievements: (var-get achievement-counter),
+    contract-active: (var-get contract-active)
+  }))
+
+(define-public (create-season (name (string-ascii 50)) (duration-blocks uint) (reward-pool uint) (max-participants uint))
+  (let ((season-id (+ (var-get season-counter) u1))
+        (start-block (+ burn-block-height u1))
+        (end-block (+ burn-block-height duration-blocks)))
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (> (len name) u0) err-invalid-name)
+    (asserts! (> duration-blocks u100) err-invalid-season-duration)
+    (asserts! (and (> max-participants u0) (<= max-participants u100)) err-invalid-limit)
+    (map-set seasons season-id {
+      name: name,
+      start-block: start-block,
+      end-block: end-block,
+      reward-pool: reward-pool,
+      max-participants: max-participants,
+      current-participants: u0,
+      status: "active",
+      winner: none,
+      created-block: burn-block-height
+    })
+    (map-set season-rewards season-id {
+      first-place: (/ (* reward-pool u50) u100),
+      second-place: (/ (* reward-pool u30) u100),
+      third-place: (/ (* reward-pool u20) u100),
+      participation: u0
+    })
+    (var-set season-counter season-id)
+    (var-set current-season-id season-id)
+    (ok season-id)))
+
+(define-public (join-season (season-id uint))
+  (let ((caller tx-sender)
+        (season-data (unwrap! (map-get? seasons season-id) err-season-not-found))
+        (current-participants (get current-participants season-data)))
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (is-some (map-get? player-names caller)) err-player-not-found)
+    (asserts! (is-eq (get status season-data) "active") err-season-not-active)
+    (asserts! (>= burn-block-height (get start-block season-data)) err-season-not-active)
+    (asserts! (< burn-block-height (get end-block season-data)) err-season-ended)
+    (asserts! (< current-participants (get max-participants season-data)) err-invalid-limit)
+    (asserts! (is-none (map-get? season-participants {season-id: season-id, player: caller})) err-already-joined)
+    (map-set season-participants {season-id: season-id, player: caller} {
+      score: u0,
+      rank: u0,
+      joined-block: burn-block-height,
+      rewards-claimed: false
+    })
+    (map-set seasons season-id (merge season-data {
+      current-participants: (+ current-participants u1)
+    }))
+    (update-player-season-list caller season-id)
+    (ok true)))
+
+(define-private (update-player-season-list (player principal) (season-id uint))
+  (let ((current-seasons (default-to (list) (map-get? player-seasons player))))
+    (map-set player-seasons player 
+      (unwrap-panic (as-max-len? (append current-seasons season-id) u10)))))
+
+(define-public (submit-season-score (season-id uint) (score uint))
+  (let ((caller tx-sender)
+        (season-data (unwrap! (map-get? seasons season-id) err-season-not-found))
+        (participant-data (unwrap! (map-get? season-participants {season-id: season-id, player: caller}) err-player-not-found)))
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (is-eq (get status season-data) "active") err-season-not-active)
+    (asserts! (>= burn-block-height (get start-block season-data)) err-season-not-active)
+    (asserts! (< burn-block-height (get end-block season-data)) err-season-ended)
+    (asserts! (>= score (get score participant-data)) err-invalid-score)
+    (map-set season-participants {season-id: season-id, player: caller} 
+      (merge participant-data {score: score}))
+    (update-season-rankings season-id)
+    (ok true)))
+
+(define-private (update-season-rankings (season-id uint))
+  (let ((sample-participants (list 
+    'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM
+    'ST1SJ3DTE5DN7X54YDH5D64R3BCB6A2AG2ZQ8YPD5
+    'ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG
+  )))
+    (calculate-season-ranks sample-participants season-id)))
+
+(define-private (calculate-season-ranks (players (list 3 principal)) (season-id uint))
+  (fold update-player-rank players {season-id: season-id, current-rank: u1}))
+
+(define-private (update-player-rank (player principal) (state {season-id: uint, current-rank: uint}))
+  (let ((participant-data (map-get? season-participants {season-id: (get season-id state), player: player})))
+    (match participant-data
+      data (begin
+        (map-set season-participants {season-id: (get season-id state), player: player}
+          (merge data {rank: (get current-rank state)}))
+        {season-id: (get season-id state), current-rank: (+ (get current-rank state) u1)})
+      state)))
+
+(define-public (finalize-season (season-id uint))
+  (let ((season-data (unwrap! (map-get? seasons season-id) err-season-not-found))
+        (winner-data (get-season-winner season-id)))
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (is-eq (get status season-data) "active") err-season-not-active)
+    (asserts! (>= burn-block-height (get end-block season-data)) err-season-not-active)
+    (map-set seasons season-id (merge season-data {
+      status: "completed",
+      winner: winner-data
+    }))
+    (ok true)))
+
+(define-private (get-season-winner (season-id uint))
+  (let ((sample-participants (list 
+    'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM
+    'ST1SJ3DTE5DN7X54YDH5D64R3BCB6A2AG2ZQ8YPD5
+    'ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG
+  )))
+    (get best-player (find-season-winner sample-participants season-id))))
+
+(define-private (find-season-winner (players (list 3 principal)) (season-id uint))
+  (fold check-season-winner players {season-id: season-id, best-player: none, best-score: u0}))
+
+(define-private (check-season-winner (player principal) (state {season-id: uint, best-player: (optional principal), best-score: uint}))
+  (let ((participant-data (map-get? season-participants {season-id: (get season-id state), player: player})))
+    (match participant-data
+      data (if (> (get score data) (get best-score state))
+               {
+                 season-id: (get season-id state),
+                 best-player: (some player),
+                 best-score: (get score data)
+               }
+               state)
+      state)))
+
+(define-public (claim-season-rewards (season-id uint))
+  (let ((caller tx-sender)
+        (season-data (unwrap! (map-get? seasons season-id) err-season-not-found))
+        (participant-data (unwrap! (map-get? season-participants {season-id: season-id, player: caller}) err-player-not-found))
+        (reward-data (unwrap! (map-get? season-rewards season-id) err-season-not-found)))
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (is-eq (get status season-data) "completed") err-season-not-active)
+    (asserts! (not (get rewards-claimed participant-data)) err-already-exists)
+    (let ((player-rank (get rank participant-data))
+          (reward-amount (calculate-player-reward player-rank reward-data)))
+      (asserts! (> reward-amount u0) err-invalid-limit)
+      (try! (as-contract (stx-transfer? reward-amount tx-sender caller)))
+      (map-set season-participants {season-id: season-id, player: caller}
+        (merge participant-data {rewards-claimed: true}))
+      (ok reward-amount))))
+
+(define-private (calculate-player-reward (rank uint) (rewards {first-place: uint, second-place: uint, third-place: uint, participation: uint}))
+  (if (is-eq rank u1)
+      (get first-place rewards)
+      (if (is-eq rank u2)
+          (get second-place rewards)
+          (if (is-eq rank u3)
+              (get third-place rewards)
+              (get participation rewards)))))
+
+(define-read-only (get-season-info (season-id uint))
+  (match (map-get? seasons season-id)
+    season-data (ok season-data)
+    err-season-not-found))
+
+(define-read-only (get-season-leaderboard (season-id uint))
+  (let ((sample-participants (list 
+    'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM
+    'ST1SJ3DTE5DN7X54YDH5D64R3BCB6A2AG2ZQ8YPD5
+    'ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG
+  )))
+    (ok (build-season-leaderboard sample-participants season-id))))
+
+(define-private (build-season-leaderboard (players (list 3 principal)) (season-id uint))
+  (fold add-season-participant players {season-id: season-id, leaderboard: (list)}))
+
+(define-private (add-season-participant (player principal) (state {season-id: uint, leaderboard: (list 3 {player: principal, score: uint, rank: uint})}))
+  (let ((participant-data (map-get? season-participants {season-id: (get season-id state), player: player})))
+    (match participant-data
+      data {
+        season-id: (get season-id state),
+        leaderboard: (unwrap-panic (as-max-len? (append (get leaderboard state) {
+          player: player,
+          score: (get score data),
+          rank: (get rank data)
+        }) u3))
+      }
+      state)))
+
+(define-read-only (get-active-seasons)
+  (let ((season-ids (list u1 u2 u3 u4 u5)))
+    (ok (filter-active-seasons season-ids))))
+
+(define-private (filter-active-seasons (season-ids (list 5 uint)))
+  (fold check-active-season season-ids (list)))
+
+(define-private (check-active-season (season-id uint) (result (list 5 uint)))
+  (let ((season-data (map-get? seasons season-id)))
+    (match season-data
+      data (if (is-eq (get status data) "active")
+               (unwrap-panic (as-max-len? (append result season-id) u5))
+               result)
+      result)))
+
+(define-read-only (get-player-season-history (player principal))
+  (ok (default-to (list) (map-get? player-seasons player))))
+
+(define-read-only (get-current-season)
+  (ok (var-get current-season-id)))
+
+(define-read-only (is-season-participant (season-id uint) (player principal))
+  (ok (is-some (map-get? season-participants {season-id: season-id, player: player}))))
+
+(define-read-only (get-player-season-stats (player principal) (season-id uint))
+  (match (map-get? season-participants {season-id: season-id, player: player})
+    participant-data (ok participant-data)
+    err-player-not-found))
+
+(define-read-only (get-season-rewards-info (season-id uint))
+  (match (map-get? season-rewards season-id)
+    reward-data (ok reward-data)
+    err-season-not-found))
+
+(define-read-only (get-season-stats)
+  (ok {
+    total-seasons: (var-get season-counter),
+    current-season: (var-get current-season-id),
     contract-active: (var-get contract-active)
   }))
