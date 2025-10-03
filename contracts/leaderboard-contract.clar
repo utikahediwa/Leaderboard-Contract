@@ -22,6 +22,10 @@
 (define-constant err-season-ended (err u502))
 (define-constant err-invalid-season-duration (err u503))
 (define-constant err-season-already-finalized (err u504))
+(define-constant err-streak-not-found (err u600))
+(define-constant err-streak-broken (err u601))
+(define-constant err-already-checked-in (err u602))
+(define-constant err-invalid-streak-threshold (err u603))
 
 (define-data-var total-players uint u0)
 (define-data-var contract-active bool true)
@@ -29,6 +33,7 @@
 (define-data-var achievement-counter uint u0)
 (define-data-var season-counter uint u0)
 (define-data-var current-season-id uint u0)
+(define-data-var streak-blocks-threshold uint u144)
 
 (define-map player-scores principal uint)
 (define-map player-names principal (string-ascii 50))
@@ -105,6 +110,26 @@
   participation: uint
 })
 
+(define-map player-streaks principal {
+  current-streak: uint,
+  longest-streak: uint,
+  last-checkin-block: uint,
+  total-checkins: uint,
+  streak-bonus-points: uint
+})
+
+(define-map streak-milestones uint {
+  threshold: uint,
+  reward-points: uint,
+  bonus-multiplier: uint,
+  name: (string-ascii 50)
+})
+
+(define-map player-streak-milestones {player: principal, milestone-id: uint} {
+  claimed: bool,
+  claimed-block: uint
+})
+
 (define-public (register-player (name (string-ascii 50)))
   (let ((caller tx-sender))
     (asserts! (var-get contract-active) err-contract-disabled)
@@ -114,6 +139,7 @@
     (map-set player-scores caller u0)
     (var-set total-players (+ (var-get total-players) u1))
     (initialize-player-achievements caller)
+    (initialize-player-streak caller)
     (ok true)))
 
 (define-public (update-score (player principal) (new-score uint))
@@ -989,5 +1015,181 @@
   (ok {
     total-seasons: (var-get season-counter),
     current-season: (var-get current-season-id),
+    contract-active: (var-get contract-active)
+  }))
+
+(define-private (initialize-player-streak (player principal))
+  (map-set player-streaks player {
+    current-streak: u0,
+    longest-streak: u0,
+    last-checkin-block: u0,
+    total-checkins: u0,
+    streak-bonus-points: u0
+  }))
+
+(define-public (daily-checkin)
+  (let ((caller tx-sender)
+        (streak-data (default-to {current-streak: u0, longest-streak: u0, last-checkin-block: u0, total-checkins: u0, streak-bonus-points: u0}
+                                 (map-get? player-streaks caller)))
+        (last-block (get last-checkin-block streak-data))
+        (blocks-threshold (var-get streak-blocks-threshold))
+        (blocks-since-last (if (> last-block u0) (- burn-block-height last-block) u0)))
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (is-some (map-get? player-names caller)) err-player-not-found)
+    (asserts! (or (is-eq last-block u0) (> blocks-since-last u10)) err-already-checked-in)
+    (if (or (is-eq last-block u0) (<= blocks-since-last (* blocks-threshold u2)))
+        (let ((new-streak (+ (get current-streak streak-data) u1))
+              (new-longest (if (> (+ (get current-streak streak-data) u1) (get longest-streak streak-data))
+                               (+ (get current-streak streak-data) u1)
+                               (get longest-streak streak-data))))
+          (map-set player-streaks caller {
+            current-streak: new-streak,
+            longest-streak: new-longest,
+            last-checkin-block: burn-block-height,
+            total-checkins: (+ (get total-checkins streak-data) u1),
+            streak-bonus-points: (+ (get streak-bonus-points streak-data) new-streak)
+          })
+          (check-streak-milestones caller new-streak)
+          (ok new-streak))
+        (begin
+          (map-set player-streaks caller {
+            current-streak: u1,
+            longest-streak: (get longest-streak streak-data),
+            last-checkin-block: burn-block-height,
+            total-checkins: (+ (get total-checkins streak-data) u1),
+            streak-bonus-points: (get streak-bonus-points streak-data)
+          })
+          (ok u1)))))
+
+(define-private (check-streak-milestones (player principal) (streak uint))
+  (let ((milestone-ids (list u1 u2 u3 u4 u5)))
+    (fold check-single-milestone milestone-ids {player: player, streak: streak})))
+
+(define-private (check-single-milestone (milestone-id uint) (state {player: principal, streak: uint}))
+  (let ((milestone-data (map-get? streak-milestones milestone-id))
+        (player (get player state))
+        (streak (get streak state)))
+    (match milestone-data
+      data (if (and (>= streak (get threshold data))
+                    (not (is-milestone-claimed player milestone-id)))
+               (claim-streak-milestone player milestone-id)
+               true)
+      true)
+    state))
+
+(define-private (is-milestone-claimed (player principal) (milestone-id uint))
+  (default-to false (get claimed (map-get? player-streak-milestones {player: player, milestone-id: milestone-id}))))
+
+(define-private (claim-streak-milestone (player principal) (milestone-id uint))
+  (let ((milestone-data (unwrap-panic (map-get? streak-milestones milestone-id))))
+    (map-set player-streak-milestones {player: player, milestone-id: milestone-id} {
+      claimed: true,
+      claimed-block: burn-block-height
+    })))
+
+(define-public (create-streak-milestone (threshold uint) (reward-points uint) (bonus-multiplier uint) (name (string-ascii 50)))
+  (let ((milestone-id (+ u1 (fold count-milestones (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) u0))))
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (> threshold u0) err-invalid-streak-threshold)
+    (asserts! (> (len name) u0) err-invalid-name)
+    (map-set streak-milestones milestone-id {
+      threshold: threshold,
+      reward-points: reward-points,
+      bonus-multiplier: bonus-multiplier,
+      name: name
+    })
+    (ok milestone-id)))
+
+(define-private (count-milestones (milestone-id uint) (count uint))
+  (if (is-some (map-get? streak-milestones milestone-id))
+      (+ count u1)
+      count))
+
+(define-read-only (get-player-streak (player principal))
+  (ok (default-to {current-streak: u0, longest-streak: u0, last-checkin-block: u0, total-checkins: u0, streak-bonus-points: u0}
+                  (map-get? player-streaks player))))
+
+(define-read-only (get-streak-leaderboard)
+  (let ((sample-players (list 
+    'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM
+    'ST1SJ3DTE5DN7X54YDH5D64R3BCB6A2AG2ZQ8YPD5
+    'ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG
+  )))
+    (ok (build-streak-leaderboard sample-players))))
+
+(define-private (build-streak-leaderboard (players (list 3 principal)))
+  (fold add-streak-entry players (list)))
+
+(define-private (add-streak-entry (player principal) (leaderboard (list 3 {player: principal, current-streak: uint, longest-streak: uint})))
+  (let ((streak-data (default-to {current-streak: u0, longest-streak: u0, last-checkin-block: u0, total-checkins: u0, streak-bonus-points: u0}
+                                 (map-get? player-streaks player))))
+    (if (is-some (map-get? player-names player))
+        (unwrap-panic (as-max-len? (append leaderboard {
+          player: player,
+          current-streak: (get current-streak streak-data),
+          longest-streak: (get longest-streak streak-data)
+        }) u3))
+        leaderboard)))
+
+(define-read-only (get-streak-milestone-info (milestone-id uint))
+  (match (map-get? streak-milestones milestone-id)
+    milestone-data (ok milestone-data)
+    err-streak-not-found))
+
+(define-read-only (get-player-milestone-status (player principal) (milestone-id uint))
+  (ok (default-to {claimed: false, claimed-block: u0}
+                  (map-get? player-streak-milestones {player: player, milestone-id: milestone-id}))))
+
+(define-read-only (get-all-streak-milestones)
+  (let ((milestone-ids (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10)))
+    (ok (filter-streak-milestones milestone-ids))))
+
+(define-private (filter-streak-milestones (milestone-ids (list 10 uint)))
+  (fold build-milestone-list milestone-ids (list)))
+
+(define-private (build-milestone-list (milestone-id uint) (result (list 10 {milestone-id: uint, threshold: uint, reward-points: uint, name: (string-ascii 50)})))
+  (let ((milestone-data (map-get? streak-milestones milestone-id)))
+    (match milestone-data
+      data (unwrap-panic (as-max-len? (append result {
+        milestone-id: milestone-id,
+        threshold: (get threshold data),
+        reward-points: (get reward-points data),
+        name: (get name data)
+      }) u10))
+      result)))
+
+(define-public (reset-player-streak (player principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (is-some (map-get? player-names player)) err-player-not-found)
+    (let ((current-data (unwrap! (map-get? player-streaks player) err-streak-not-found)))
+      (map-set player-streaks player (merge current-data {
+        current-streak: u0
+      }))
+      (ok true))))
+
+(define-public (update-streak-threshold (new-threshold uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (> new-threshold u10) err-invalid-streak-threshold)
+    (var-set streak-blocks-threshold new-threshold)
+    (ok true)))
+
+(define-read-only (is-streak-active (player principal))
+  (let ((streak-data (map-get? player-streaks player)))
+    (match streak-data
+      data (let ((blocks-since (if (> (get last-checkin-block data) u0)
+                                   (- burn-block-height (get last-checkin-block data))
+                                   u0)))
+             (ok (and (> (get current-streak data) u0)
+                      (<= blocks-since (* (var-get streak-blocks-threshold) u2)))))
+      (ok false))))
+
+(define-read-only (get-streak-stats)
+  (ok {
+    streak-threshold: (var-get streak-blocks-threshold),
     contract-active: (var-get contract-active)
   }))
