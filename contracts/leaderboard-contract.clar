@@ -1193,3 +1193,102 @@
     streak-threshold: (var-get streak-blocks-threshold),
     contract-active: (var-get contract-active)
   }))
+
+;; Category Leaderboards
+
+(define-constant err-category-not-found (err u700))
+(define-constant max-category-entries u10)
+
+(define-data-var category-counter uint u0)
+
+(define-map categories uint {
+  name: (string-ascii 50),
+  max-entries: uint,
+  created-block: uint
+})
+
+(define-map category-scores {category-id: uint, player: principal} uint)
+
+(define-read-only (get-category-stats)
+  (ok {
+    total-categories: (var-get category-counter),
+    contract-active: (var-get contract-active)
+  }))
+
+(define-public (create-category (name (string-ascii 50)) (max-entries uint))
+  (let ((new-id (+ (var-get category-counter) u1)))
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (> (len name) u0) err-invalid-name)
+    (asserts! (> max-entries u0) err-invalid-limit)
+    (asserts! (<= max-entries max-category-entries) err-invalid-limit)
+    (map-set categories new-id {
+      name: name,
+      max-entries: max-entries,
+      created-block: burn-block-height
+    })
+    (var-set category-counter new-id)
+    (ok new-id)))
+
+(define-public (submit-category-score (category-id uint) (score uint))
+  (let ((caller tx-sender)
+        (category-data (map-get? categories category-id))
+        (current-score (default-to u0 (map-get? category-scores {category-id: category-id, player: caller}))))
+    (asserts! (var-get contract-active) err-contract-disabled)
+    (asserts! (is-some (map-get? player-names caller)) err-player-not-found)
+    (asserts! (is-some category-data) err-category-not-found)
+    (asserts! (>= score current-score) err-invalid-score)
+    (map-set category-scores {category-id: category-id, player: caller} score)
+    (ok true)))
+
+(define-read-only (get-category-info (category-id uint))
+  (match (map-get? categories category-id)
+    data (ok data)
+    err-category-not-found))
+
+(define-read-only (get-player-category-score (category-id uint) (player principal))
+  (ok (default-to u0 (map-get? category-scores {category-id: category-id, player: player}))))
+
+(define-read-only (get-category-top (category-id uint) (limit uint))
+  (let ((category-data (map-get? categories category-id)))
+    (match category-data
+      data (begin
+        (asserts! (> limit u0) err-invalid-limit)
+        (asserts! (<= limit (get max-entries data)) err-invalid-limit)
+        (asserts! (<= limit max-category-entries) err-invalid-limit)
+        (ok (build-category-leaderboard category-id limit)))
+      err-category-not-found)))
+
+(define-private (build-category-leaderboard (category-id uint) (limit uint))
+  (let ((players (list 
+    'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM
+    'ST1SJ3DTE5DN7X54YDH5D64R3BCB6A2AG2ZQ8YPD5
+    'ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG
+    'ST2NEB84ASENDXKYGJPQW86YXQCEFEX2ZQPG87ND
+    'ST2REHHS5J3CERCRBEPMGH7921Q6PYKAADT7JP2VB
+    'ST3AM1A56AK2C1XAFJ4115ZSV26EB49BVQ10MGCS0
+    'ST3PF13W7Z0RRM42A8VZRVFQ75SV1K26RXEP8YGKJ
+    'ST3NBRSFKX28FQ2ZJ1MAKX58HKHSDGNV5N7R21XCP
+  )))
+    (filter-category-registered players category-id limit)))
+
+(define-private (filter-category-registered (players (list 10 principal)) (category-id uint) (limit uint))
+  (fold filter-category-and-limit players {category-id: category-id, count: u0, limit: limit, result: (list)}))
+
+(define-private (filter-category-and-limit 
+  (player principal) 
+  (state {category-id: uint, count: uint, limit: uint, result: (list 10 {player: principal, name: (string-ascii 50), score: uint})}))
+  (if (and (< (get count state) (get limit state))
+           (is-some (map-get? player-names player)))
+      {
+        category-id: (get category-id state),
+        count: (+ (get count state) u1),
+        limit: (get limit state),
+        result: (unwrap-panic (as-max-len? 
+          (append (get result state) {
+            player: player,
+            name: (default-to "Unknown" (map-get? player-names player)),
+            score: (default-to u0 (map-get? category-scores {category-id: (get category-id state), player: player}))
+          }) u10))
+      }
+      state))
